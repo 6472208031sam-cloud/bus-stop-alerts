@@ -221,6 +221,11 @@
     .next-stop { font-family: "Archivo", sans-serif; font-size: clamp(1.65rem, 5vw, 2.4rem); letter-spacing: -.035em; margin-top: 5px; }
     .distance { margin-top: 8px; color: var(--muted); }
     .progress-wrap { margin: 2px 0 20px; }
+    .trip-summary-card { border: 1px solid var(--line); background: var(--surface-2); border-radius: 12px; padding: 12px 14px; margin: 0 0 20px; }
+    .trip-summary-title { color: var(--muted); font-size: .84rem; font-weight: 700; margin-bottom: 8px; }
+    .trip-summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
+    .trip-summary-grid .ts-label { display: block; color: var(--muted); font-size: .76rem; font-weight: 700; }
+    .trip-summary-grid .ts-value { font-size: 1.05rem; font-weight: 700; }
     .progress-label { display: flex; justify-content: space-between; gap: 12px; font-size: .82rem; color: var(--muted); margin-bottom: 7px; }
     .track { height: 9px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
     .fill { height: 100%; width: 0%; background: var(--green); transition: width .25s ease; }
@@ -447,6 +452,15 @@
           <div class="progress-wrap">
             <div class="progress-label"><span>Route progress</span><span id="progressText">0 of 7 stops</span></div>
             <div class="track"><div class="fill" id="progressFill"></div></div>
+          </div>
+          <div class="trip-summary-card" id="tripSummaryCard" hidden>
+            <div class="trip-summary-title">Trip summary</div>
+            <div class="trip-summary-grid">
+              <div><span class="ts-label">Duration</span><span class="ts-value" id="tsDuration">—</span></div>
+              <div><span class="ts-label">Distance</span><span class="ts-value" id="tsDistance">—</span></div>
+              <div><span class="ts-label">Avg speed</span><span class="ts-value" id="tsSpeed">—</span></div>
+              <div><span class="ts-label">Minutes behind</span><span class="ts-value" id="tsDelay">—</span></div>
+            </div>
           </div>
           <div class="map-wrap">
             <div id="routeMap" aria-label="Route map"></div>
@@ -1006,7 +1020,7 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(function () { $('toast').classList.remove('show'); }, 3000);
       }
-      var APP_VERSION = '8.43';
+      var APP_VERSION = '8.44';
       try { var _vb = document.getElementById("verBadge"); if (_vb) _vb.textContent = 'v' + APP_VERSION; } catch (e) {}
       // ---- Diagnostic logging ----
       var LOG_MAX = 5000;
@@ -1508,6 +1522,111 @@
         return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       }
 
+      // ---- Trip Summary (v8.44, spec D1-D13 + audited plan 2026-12-05) ----
+      // Page-driven rides accumulate distance here (Follow Me rule) and write
+      // ONE record to trips/<tag>/<date>/<rideId> at the ending. Native rides
+      // do the same in the native tracker; the page then only renders the
+      // snapshot's tripSummary payload. The write is gated on config presence
+      // only, never on the follower-alerts toggle (alertsOn rides as data).
+      // St Cecilia has no timetable, so delaySec stays null (dash) by design.
+      var tripAcc = null;
+      function tripTimeMin(str) {
+        if (!str) return null;
+        var m = /^\s*(\d{1,2}):(\d{2})\s*([AP]M)\s*$/i.exec(str);
+        if (!m) return null;
+        var h = parseInt(m[1], 10) % 12;
+        if (/pm/i.test(m[3])) h += 12;
+        return h * 60 + parseInt(m[2], 10);
+      }
+      function torontoSecOfDay() {
+        try {
+          var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' }).formatToParts(new Date());
+          var h = 0, mi = 0, s = 0;
+          parts.forEach(function (p) { if (p.type === 'hour') h = parseInt(p.value, 10); if (p.type === 'minute') mi = parseInt(p.value, 10); if (p.type === 'second') s = parseInt(p.value, 10); });
+          return h * 3600 + mi * 60 + s;
+        } catch (e) { var d = new Date(); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); }
+      }
+      function tripStart() {
+        var now = Date.now();
+        tripAcc = { total: 0, anchorLat: null, anchorLng: null, hasFix: false, startedAt: now, dateKey: torontoDateStr(), rideId: 'w' + now.toString(36) + Math.floor(Math.random() * 1e6).toString(36), onBusTaken: false, offset: 0, sumStartTs: null, delaySec: null, written: false };
+        hideTripSummary();
+        try { localStorage.removeItem('stcecilia_trip_card'); } catch (e) {}
+      }
+      function tripOnFix(lat, lng, acc) {
+        if (!tripAcc || tripAcc.written) return;
+        if (acc === null || acc === undefined || acc < 0 || acc > 100) return;
+        if (tripAcc.anchorLat !== null) {
+          var step = distanceMeters(tripAcc.anchorLat, tripAcc.anchorLng, lat, lng);
+          if (step > acc) tripAcc.total += step;
+        }
+        tripAcc.anchorLat = lat; tripAcc.anchorLng = lng; tripAcc.hasFix = true;
+      }
+      function tripOnBusEvent(departedStop) {
+        if (!tripAcc || tripAcc.written) return;
+        if (!tripAcc.onBusTaken) {
+          tripAcc.onBusTaken = true;
+          tripAcc.offset = tripAcc.total;
+          tripAcc.sumStartTs = Date.now();
+        }
+        var sm = tripTimeMin(departedStop && departedStop.time);
+        if (sm !== null) tripAcc.delaySec = torontoSecOfDay() - sm * 60 - 60;
+      }
+      function tripOnArrival(stop) {
+        if (!tripAcc || tripAcc.written) return;
+        var sm = tripTimeMin(stop && stop.time);
+        if (sm !== null) tripAcc.delaySec = torontoSecOfDay() - sm * 60;
+      }
+      function tripFinish(endReason) {
+        if (NATIVE || !tripAcc || tripAcc.written) return;
+        tripAcc.written = true;
+        var rec = {
+          app: 'stc', route: mode.toUpperCase(),
+          startTs: tripAcc.sumStartTs || tripAcc.startedAt,
+          endTs: Date.now(),
+          distM: tripAcc.hasFix ? Math.max(0, Math.round(tripAcc.total - tripAcc.offset)) : null,
+          delaySec: tripAcc.delaySec,
+          alertsOn: followerAlertsOn(),
+          endReason: endReason
+        };
+        if (FB_BASE && DEVICE_ID) {
+          try {
+            fetch(FB_BASE + '/' + fbParentPath() + '/trips/' + DEVICE_ID + '/' + tripAcc.dateKey + '/' + tripAcc.rideId + '.json',
+              { method: 'PUT', body: JSON.stringify(rec), keepalive: true }).catch(function () {});
+          } catch (e) {}
+        }
+        logEvent('SYS', 'Trip summary written (' + endReason + ')');
+        saveTripCard(rec);
+        renderTripSummary(rec);
+      }
+      function fmtTripDuration(ms) {
+        var mins = Math.round(ms / 60000);
+        if (mins >= 60) { var h = Math.floor(mins / 60); var r = mins % 60; return h + ' h ' + (r < 10 ? '0' : '') + r + ' min'; }
+        return mins + ' min';
+      }
+      function fmtTripDelay(d) {
+        if (d === null || d === undefined) return '—';
+        if (Math.abs(d) < 50) return 'On time';
+        var mins = Math.round(Math.abs(d) / 60);
+        var word;
+        if (mins >= 60) { var h = Math.floor(mins / 60); var r = mins % 60; word = h + ' h' + (r > 0 ? ' ' + r + ' min' : ''); }
+        else word = mins + ' min';
+        return word + (d > 0 ? ' late' : ' early');
+      }
+      function renderTripSummary(rec) {
+        if (!rec) { hideTripSummary(); return; }
+        var dur = rec.endTs - rec.startTs;
+        $('tsDuration').textContent = fmtTripDuration(dur);
+        $('tsDistance').textContent = (rec.distM === null || rec.distM === undefined) ? '—' : (rec.distM / 1000).toFixed(1) + ' km';
+        $('tsSpeed').textContent = (rec.distM === null || rec.distM === undefined || dur <= 0) ? '—' : (rec.distM / (dur / 1000) * 3.6).toFixed(1) + ' km/h';
+        $('tsDelay').textContent = fmtTripDelay(rec.delaySec);
+        $('tripSummaryCard').hidden = false;
+      }
+      function hideTripSummary() { var c = $('tripSummaryCard'); if (c) c.hidden = true; }
+      function saveTripCard(rec) { try { localStorage.setItem('stcecilia_trip_card', JSON.stringify(rec)); } catch (e) {} }
+      function restoreTripCard() {
+        try { var raw = localStorage.getItem('stcecilia_trip_card'); if (raw) renderTripSummary(JSON.parse(raw)); } catch (e) {}
+      }
+
       function onPosition(position) {
         var accuracy = Math.round(position.coords.accuracy);
         clearGpsProblem();
@@ -1516,6 +1635,7 @@
         $('gpsPulse').classList.add('live');
         var lat = position.coords.latitude, lng = position.coords.longitude;
         updateUserDot(lat, lng, accuracy);
+        try { tripOnFix(lat, lng, position.coords.accuracy); } catch (e) {}
         logGpsThrottled('fix lat=' + lat.toFixed(6) + ' lng=' + lng.toFixed(6) + ' acc=' + accuracy + 'm');
         var idx = stops.findIndex(function (s) { return !s.reached; });
         var snappedThisFix = false;
@@ -1633,6 +1753,7 @@
                   fetch('https://ntfy.sh/' + NTFY_TOPIC, { method: 'POST', body: msg, keepalive: true }).catch(function () {});
                 } catch (e) {}
                 logEvent('STOP', 'On-bus: ' + msg);
+                try { tripOnBusEvent(stop); } catch (e) {}
                 try { showOnBusPill('Stop ' + next.number + ': ' + next.name); } catch (e) {}
               }
             }
@@ -1864,6 +1985,7 @@ var AM_CHECKPOINTS = [
           stops: tabStops.map(function (s) {
             return {
               number: s.number,
+              timeMin: tripTimeMin(s.time),
               label: stopLabelNumbered(s),
               name: stopLabel(s),
               lat: s.lat, lng: s.lng,
@@ -2298,6 +2420,8 @@ var AM_CHECKPOINTS = [
           if (tracking && state === 'ended') stopTracking(false, 'snapshot-ended');
         }
         try { logRequestTick(false); } catch (e) {}
+        if (snap && snap.tripSummary) { saveTripCard(snap.tripSummary); renderTripSummary(snap.tripSummary); }
+        else if (state === 'active') hideTripSummary();
         if (snap) renderSettingsFromSnapshot(snap);
         return true;
       }
@@ -2359,6 +2483,7 @@ var AM_CHECKPOINTS = [
           if (!locationRequestPending || requestToken !== locationRequestToken) return;
           locationRequestPending = false;
           tracking = true;
+          try { tripStart(); } catch (e) {}
           $('stopBtn').disabled = false;
           onPosition(position);
           try { showModeWarnIfMismatch(); } catch (e) {}
@@ -2379,6 +2504,9 @@ var AM_CHECKPOINTS = [
 
       function stopTracking(preserveGpsStatus, source) {
         logEvent('SYS', 'stopTracking() called, source=' + ((typeof source === 'string' && source) ? source : 'unspecified'));
+        if (!NATIVE && tripAcc && !tripAcc.written) {
+          try { tripFinish(source === 'my-stop-off' ? 'got-off' : 'manual'); } catch (e) {}
+        }
         try { hideModeWarn(); } catch (e) {}
         if (NATIVE && tracking) { try { window.NativeBridge.stopRide(); } catch (e) {} }
         stopDotWatch();
@@ -2410,6 +2538,7 @@ var AM_CHECKPOINTS = [
       }
 
       function finishRoute() {
+        try { tripFinish('route-complete'); } catch (e) {}
         stopTracking(false, 'finish-route');
         $('tripKicker').textContent = 'Route complete';
         $('nextStopDisplay').textContent = 'Final stop reached';
@@ -2537,6 +2666,7 @@ var AM_CHECKPOINTS = [
 
       function triggerArrival(stop, quiet, isTest) {
         try { hideOnBusPill(); } catch (e) {}
+        try { if (mode === 'pm' && !quiet) tripOnArrival(stop); } catch (e) {}
         logEvent('STOP', (isTest ? '[TEST] ' : '') + 'Arrival triggered: ' + stopLabelNumbered(stop));
         if (!quiet) {
           playAlert();
@@ -2558,6 +2688,7 @@ var AM_CHECKPOINTS = [
         if (!quiet) sendStopPush(stop, isTest);
         // Auto-stop on "got off" (PM My Stop): journey done for this phone.
         if (!quiet && msT && mineT && mode === 'pm') {
+          try { tripFinish('got-off'); } catch (e) {}
           var offMsg = '\uD83D\uDCF1 ' + devTag() + ' off bus. Tracking stopped.';
           if (isTest) offMsg = TEST_PREFIX + offMsg;
           if (!followerAlertsOn()) {
@@ -2770,6 +2901,7 @@ var AM_CHECKPOINTS = [
         sel.value = getMyStop();
       }
       renderMyStopSelect();
+      try { restoreTripCard(); } catch (e) {}
       $('myStopSelect').addEventListener('change', function () {
         setMyStop(this.value);
         pushScheduleToNative();

@@ -1,0 +1,10 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "pos-4688de3309369eb335b245d1": {
+      ".read": true,
+      ".write": true
+    }
+  }
+}
