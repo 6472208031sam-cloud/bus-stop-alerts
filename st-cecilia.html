@@ -1605,7 +1605,7 @@
       }
       function fmtTripDelay(d) {
         if (d === null || d === undefined) return '—';
-        if (Math.abs(d) < 50) return 'On time';
+        if (Math.abs(d) < 50) return 'on time';
         var mins = Math.round(Math.abs(d) / 60);
         var word;
         if (mins >= 60) { var h = Math.floor(mins / 60); var r = mins % 60; word = h + ' h' + (r > 0 ? ' ' + r + ' min' : ''); }
