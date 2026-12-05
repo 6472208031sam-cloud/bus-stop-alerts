@@ -1,10 +1,10 @@
-# Handoff — Bus Follower page v6.20, channel PRESET (for the receiving Muse)
+# Handoff — Bus Follower page v6.50, channel PRESET (for the receiving Muse)
 
 ## What you're getting
-One file: `OtherMuseApp-v6.20.html` — the complete, current Bus Follower page
+One file: `OtherMuseApp-v6.50.html` — the complete, current Bus Follower page
 (single-file HTML, Leaflet map over an ntfy channel), byte-identical to the
 sender's live page. Save it as `index.html` in the bus-follower repo. Nothing to merge.
-(If you deployed the v6.19 file earlier, just replace it with this one — same drill.)
+(If you deployed an earlier file, just replace it with this one — same drill.)
 
 ## The channel is already set — and now it's the only authority
 The ntfy channel in use is preset in the file as the page's built-in constant.
@@ -15,7 +15,14 @@ stored channel with it. Anyone opening the page connects to that channel automat
 
 ## Ship it
 Commit, push to GitHub Pages, wait ~1 minute, and confirm the live page header
-reads **v6.20**.
+reads **v6.50**.
+
+## What's new (v6.50)
+- **Trip summary block:** when a trip ends, the driver phone writes one record
+  (`trips/<device>/<date>/<rideId>`: duration inputs, distance, final Minutes
+  Behind, end reason) and the follower renders a "Trip summary" block on the
+  trip card — live view and history — from that record, verbatim. Phones on
+  v88 write it; older rides simply show no block.
 
 ## What's new (v6.18 + v6.19 + v6.20, over the v6.17 you may already have)
 - **v6.18 — "School" label:** the PM route's start stop (data letter `S`) renders as
