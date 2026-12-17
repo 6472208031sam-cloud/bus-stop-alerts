@@ -758,6 +758,15 @@
           return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
         }
       }
+      // v9.48: Toronto date key for an arbitrary instant (trip-card guard
+      // meta derives the ride's start-day from the snapshot's startedAt).
+      function torontoDateStrOf(ms) {
+        try {
+          return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit'
+          }).format(new Date(ms));
+        } catch (e) { return torontoDateStr(); }
+      }
       function defaultModeByTime() { return torontoHour() >= 12 ? 'pm' : 'am'; }
       function setDirection(dir, quiet) {
         if (dir === mode) return;
@@ -1052,7 +1061,7 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(function () { $('toast').classList.remove('show'); }, 3000);
       }
-      var APP_VERSION = '9.47';
+      var APP_VERSION = '9.48';
       // Update version badge (must be here - inside IIFE scope)
       try { var _vb = document.getElementById("verBadge"); if (_vb) _vb.textContent = 'v' + APP_VERSION; } catch (e) {}
       // ---- Diagnostic logging ----
@@ -1067,6 +1076,20 @@
       }
       function persistLogs() {
         try { localStorage.setItem('bsa_logs', JSON.stringify(logEntries.slice(-LOG_MAX))); } catch (e) {}
+        mirrorPageLogs();
+      }
+      // v9.48 (Android pocket case): mirror the persisted page entries to a
+      // native bridge file whenever they change, so the native tracker can
+      // compose the full log at a ride ending even when this page never
+      // loaded. Carries the page version for the export header. Staleness is
+      // bounded by the persist cadence (<=9 entries); ending renders and
+      // pagehide force a persist. Feature-detected: absent on iOS/old apps.
+      function mirrorPageLogs() {
+        try {
+          if (window.NativeBridge && typeof window.NativeBridge.savePageLogs === 'function') {
+            window.NativeBridge.savePageLogs(JSON.stringify({ pageVersion: APP_VERSION, entries: logEntries.slice(-LOG_MAX) }));
+          }
+        } catch (e) {}
       }
       function logEvent(cat, msg) {
         var now = new Date();
@@ -1084,6 +1107,7 @@
       }
       loadPersistedLogs();
       logEvent('SYS', 'App opened (Bus v' + APP_VERSION + ' [' + (typeof DEVICE_ID !== 'undefined' ? DEVICE_ID : '?') + '])');
+      persistLogs(); // v9.48: land the page-logs bridge file from the first open (first-ride-after-install edge)
       var logFilterCat = 'ALL';
       function renderLogs() {
         var list = $('logList');
@@ -1177,6 +1201,38 @@
       var logAutoAttempted = '';
       var logSendCooldownUntil = 0;
       var logLastSnap = null;
+      // v9.48: native log upload (quiet sends). When the bridge offers the
+      // chunked handoff, quiet sends compose here and upload native-side so
+      // the transfer survives suspension; durable outcomes drain back and
+      // settle exactly once. Marks span the native upload so the 3 s
+      // snapshot does not re-compose. Where the bridge offers only a send
+      // claim (Android), the page defers to the native-owned ending send
+      // and keeps its fetch as the backstop. Neither bridge -> fetch path.
+      var logNativeMarks = null; // {settleId, rideId, reqAt, at}
+      var logDrainedIds = {}; // settleIds already applied this page session
+      function nativeLogUpload() {
+        try { return !!(window.NativeBridge && typeof window.NativeBridge.logUploadBegin === 'function' && typeof window.NativeBridge.logUploadChunk === 'function' && typeof window.NativeBridge.logUploadCommit === 'function'); } catch (e) { return false; }
+      }
+      function nativeLogState() {
+        try {
+          if (window.NativeBridge && typeof window.NativeBridge.getLogSendState === 'function') {
+            var s = window.NativeBridge.getLogSendState();
+            if (typeof s === 'string') s = JSON.parse(s);
+            if (s && typeof s === 'object') return s;
+          }
+        } catch (e) {}
+        return null;
+      }
+      function logNativeMarksFresh() {
+        if (!logNativeMarks) return false;
+        // Stale marks clear: native dedupe by settle key makes a re-handoff safe.
+        if (Date.now() - logNativeMarks.at > 600000) { logNativeMarks = null; return false; }
+        return true;
+      }
+      function nativeClaimFresh() {
+        var ns = nativeLogState();
+        return !!(ns && ns.claimedRideId && ns.claimedAt && (Date.now() - ns.claimedAt) < 120000);
+      }
       function fbParentPath() { var p = FB_PATH.split('/'); return p.slice(0, -1).join('/'); }
       function presenceStamp() {
         // Phone Presence page stamp (v9.38): the panel's
@@ -1217,7 +1273,13 @@
       function setAutoLog(on) { try { localStorage.setItem('bsa_autolog', on ? '1' : '0'); } catch (e) {} }
       function handledRideId() { try { return localStorage.getItem('bsa_handled_ride') || ''; } catch (e) { return ''; } }
       function setHandledRideId(id) { try { localStorage.setItem('bsa_handled_ride', id || ''); } catch (e) {} }
-      function fulfilledReqAt() { try { return parseInt(localStorage.getItem('bsa_logreq_done') || '0', 10) || 0; } catch (e) { return 0; } }
+      function fulfilledReqAt() {
+        var v = 0;
+        try { v = parseInt(localStorage.getItem('bsa_logreq_done') || '0', 10) || 0; } catch (e) {}
+        var ns = nativeLogState(); // v9.48: a native-landed send settles requests too
+        if (ns && typeof ns.fulfilledReqAt === 'number' && ns.fulfilledReqAt > v) v = ns.fulfilledReqAt;
+        return v;
+      }
       function setFulfilledReqAt(ms) { try { localStorage.setItem('bsa_logreq_done', String(ms)); } catch (e) {} }
       function sendLogsCore(reasons, settle) {
         if (logSendInFlight) return;
@@ -1235,13 +1297,20 @@
           label: (typeof getDeviceLabel === 'function' ? getDeviceLabel() : ''),
           text: text
         };
+        // v9.48: quiet sends route native when the bridge offers the
+        // handoff; a failed handoff falls back to the fetch below for this
+        // send (settle untouched). Manual sends keep the fetch + toast.
+        if (!manual && nativeLogUpload() && sendLogsNative(rec, reasons, settle)) {
+          logSendInFlight = false;
+          return;
+        }
         fetch(FB_BASE + '/' + parts.slice(0, -1).join('/') + '/logs/' + DEVICE_ID + '.json', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rec)
         }).then(function (r) {
           logSendInFlight = false;
           if (btn) btn.disabled = false;
           if (r.ok) {
-            if (manual) { showToast('Logs sent ✓'); logEvent('SYS', 'Logs sent to Firebase (' + text.split('\n').length + ' lines)'); persistLogs(); settleAfterAnySend(); }
+            if (manual) { showToast('Logs sent ✓'); logEvent('SYS', 'Logs sent to Firebase (' + text.split('\n').length + ' lines)'); persistLogs(); settleAfterAnySend(); cancelNativeLogUploads(); }
             else {
               logEvent('SYS', 'Logs sent (' + reasons.join(' + ') + ')'); persistLogs();
               if (settle && settle.rideId) setHandledRideId(settle.rideId);
@@ -1263,6 +1332,92 @@
       function noteQuietFailure(settle) {
         logSendCooldownUntil = Date.now() + 60000;
         if (settle && settle.rideId) logAutoAttempted = settle.rideId;
+      }
+      // v9.48: hand a composed quiet send to the native background uploader.
+      // Meta carries the slot URL (computed page-side, byte-exact), the
+      // compose-instant sentAt (the slot self-settle guard depends on it),
+      // the settle keys, and the expected body size; the JSON body follows
+      // in 24 KB chunks. Returns true when native accepted (started or
+      // duplicate); the outcome line is written native-side at completion.
+      function sendLogsNative(rec, reasons, settle) {
+        var rideId = (settle && settle.rideId) || null;
+        var reqAt = (settle && settle.reqAt) || 0;
+        var settleId = (rideId || '') + '|' + reqAt + '|' + rec.sentAt;
+        var body = JSON.stringify(rec);
+        var bytes = body.length;
+        try { bytes = unescape(encodeURIComponent(body)).length; } catch (e) {}
+        var meta = {
+          slotUrl: FB_BASE + '/' + fbParentPath() + '/logs/' + DEVICE_ID + '.json',
+          settleId: settleId,
+          sentAt: rec.sentAt,
+          sentToronto: rec.sentToronto,
+          app: rec.app,
+          label: rec.label,
+          reasons: reasons,
+          rideId: rideId,
+          reqAt: reqAt,
+          bodyBytes: bytes,
+          chars: body.length
+        };
+        try {
+          var b = window.NativeBridge.logUploadBegin(JSON.stringify(meta));
+          if (b === 'duplicate') { logNativeMarks = { settleId: settleId, rideId: rideId, reqAt: reqAt, at: Date.now() }; return true; }
+          if (b === 'error' || b === false) return false;
+          var CH = 24576, n = 0;
+          for (var i = 0; i < body.length;) {
+            if (++n > 200) return false;
+            var end = Math.min(i + CH, body.length);
+            // Never split a surrogate pair across chunks: native verifies
+            // the assembled UTF-8 byte count exactly (P5).
+            if (end < body.length) { var cc = body.charCodeAt(end - 1); if (cc >= 0xD800 && cc <= 0xDBFF) end--; }
+            var c = window.NativeBridge.logUploadChunk(body.slice(i, end));
+            if (c === 'error' || c === false) return false;
+            i = end;
+          }
+          var res = window.NativeBridge.logUploadCommit();
+          if (res === 'error' || res === false) return false;
+          logNativeMarks = { settleId: settleId, rideId: rideId, reqAt: reqAt, at: Date.now() };
+          return true;
+        } catch (e) { return false; }
+      }
+      // v9.48: apply durable native upload outcomes exactly once. Success
+      // settles (handled ride / fulfilled request); failure takes the same
+      // cooldown + attempted-mark as a failed fetch. Superseded outcomes
+      // (manual send won) settle nothing and mint no failure. The outcome
+      // log line itself is written native-side at completion.
+      function drainLogOutcomes() {
+        if (!window.NativeBridge || typeof window.NativeBridge.getPendingLogOutcomes !== 'function') return;
+        var list;
+        try { list = window.NativeBridge.getPendingLogOutcomes(); if (typeof list === 'string') list = JSON.parse(list); } catch (e) { return; }
+        if (!list || !list.length) return;
+        var applied = false;
+        for (var i = 0; i < list.length; i++) {
+          var o = list[i];
+          if (!o || !o.settleId) continue;
+          if (!logDrainedIds[o.settleId]) {
+            logDrainedIds[o.settleId] = true;
+            if (o.superseded) { /* manual supersede: no settle, no failure */ }
+            else if (o.ok) {
+              if (o.rideId) setHandledRideId(o.rideId);
+              if (o.reqAt) { setFulfilledReqAt(o.reqAt); deleteLogRequest(); }
+            } else {
+              noteQuietFailure({ rideId: o.rideId || null, reqAt: o.reqAt || 0 });
+            }
+            applied = true;
+          }
+          if (logNativeMarks && logNativeMarks.settleId === o.settleId) logNativeMarks = null;
+          try { if (typeof window.NativeBridge.ackLogOutcome === 'function') window.NativeBridge.ackLogOutcome(o.settleId); } catch (e) {}
+        }
+        if (applied) logReevaluate();
+      }
+      // Native nudge: an upload completed while the page is alive.
+      function nativeLogSendOutcome() { try { drainLogOutcomes(); } catch (e) {} }
+      // v9.48: a manual success supersedes any in-flight native upload so a
+      // staler native write cannot clobber the slot afterwards.
+      function cancelNativeLogUploads() {
+        try { if (window.NativeBridge && typeof window.NativeBridge.cancelPendingLogUploads === 'function') window.NativeBridge.cancelPendingLogUploads(); } catch (e) {}
+        logNativeMarks = null;
+        try { drainLogOutcomes(); } catch (e) {}
       }
       function deleteLogRequest() {
         try { fetch(FB_BASE + '/' + fbParentPath() + '/logRequests/' + DEVICE_ID + '.json', { method: 'DELETE' }).catch(function () {}); } catch (e) {}
@@ -1290,19 +1445,31 @@
         if (!NATIVE || !snap || !snap.rideId) return;
         var rid = String(snap.rideId);
         if (handledRideId() === rid) return;
+        var ns = nativeLogState(); // v9.48: native-owned ending sends (Android claim)
+        if (ns) {
+          if (ns.handledRideId === rid) { setHandledRideId(rid); return; }
+          if (ns.claimedRideId === rid && ns.claimedAt && (Date.now() - ns.claimedAt) < 120000) return; // native owns this ending's send right now
+        }
+        if (logNativeMarksFresh() && logNativeMarks.rideId === rid) return; // native upload already owns this ending
         if (logAutoAttempted === rid) return;
         if (!autoLogOn()) { setHandledRideId(rid); return; }
-        logTrigFire([reason], { rideId: rid, reqAt: 0 }, false);
+        // v9.48: the native handoff is not gated on the fetchLogRequest
+        // round-trip (the wake window is brief); a known pending request
+        // still merges, and the request tick + slot sentAt guard cover
+        // the rest. The fetch fallback keeps today's gated behaviour.
+        logTrigFire([reason], { rideId: rid, reqAt: 0 }, nativeLogUpload());
       }
       function logTrigFire(reasons, settle, skipReqFetch) {
         if (logSendInFlight || logTrigBusy) return;
+        if (logNativeMarksFresh()) return; // v9.48: a native upload is in flight; the drain reevaluates
+        if (nativeClaimFresh()) return; // v9.48: Android native owns a send right now
         if (Date.now() < logSendCooldownUntil) return;
         logTrigBusy = true;
         var go = function (pending) {
           logTrigBusy = false;
           var rs = reasons.slice();
           var st = { rideId: settle.rideId || null, reqAt: settle.reqAt || 0 };
-          if (pending && rs.indexOf('requested') === -1) { rs.push('requested'); st.reqAt = pending.requestedAt; }
+          if (pending && pending.requestedAt > fulfilledReqAt() && rs.indexOf('requested') === -1) { rs.push('requested'); st.reqAt = pending.requestedAt; }
           if (!rs.length) return;
           sendLogsCore(rs, st);
         };
@@ -1325,6 +1492,7 @@
       }
       function logRequestTick(force) {
         if (!NATIVE || logSendInFlight || logTrigBusy) return;
+        if (logNativeMarksFresh()) return; // v9.48: native upload in flight; the drain reevaluates
         var now = Date.now();
         if (!force && now - logReqLastCheck < 10000) return;
         if (now < logSendCooldownUntil) return;
@@ -1405,10 +1573,11 @@
         var autoT = $('logAutoToggle');
         if (autoT) {
           autoT.checked = autoLogOn();
-          autoT.addEventListener('change', function () { setAutoLog(autoT.checked); try { logEvent('SYS', 'Auto-send logs ' + (autoT.checked ? 'on' : 'off')); } catch (e) {} });
+          autoT.addEventListener('change', function () { setAutoLog(autoT.checked); try { logEvent('SYS', 'Auto-send logs ' + (autoT.checked ? 'on' : 'off')); } catch (e) {} try { pushConfigToNative(); } catch (e) {} });
         }
         if (NATIVE) {
           setInterval(function () { try { logRequestTick(false); } catch (e) {} try { presenceStamp(); } catch (e) {} }, 30000);
+          try { drainLogOutcomes(); } catch (e) {} // v9.48: settle native uploads that completed while the page was away
           try { logRequestTick(true); } catch (e) {}
           try { presenceStamp(); } catch (e) {}
         }
@@ -1555,7 +1724,7 @@
         return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       }
 
-      // ---- Trip Summary (v9.47, spec D1-D13 + audited plan 2026-12-05) ----
+      // ---- Trip Summary (v9.47, spec D1-D13 + audited plan 2026-12-05; v9.48 stub tiers + native log upload) ----
       // Page-driven rides accumulate distance here (Follow Me rule) and write
       // ONE record to trips/<tag>/<date>/<rideId> at the ending. Native rides
       // do the same in the native tracker; the page then only renders the
@@ -1578,11 +1747,82 @@
           return h * 3600 + mi * 60 + s;
         } catch (e) { var d = new Date(); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); }
       }
+      // Tier definition (v9.48, ONE shared definition across the followers
+      // and every card store): Tier A (real ride) = endReason is not
+      // slc-abandon AND (natural ending [route-complete/got-off/skip-final/
+      // schedule-override] with duration >= 60 s or distM >= 100, OR any
+      // ending with duration >= 180 s or distM >= 250). distM absent/null
+      // counts as 0. Tier B = everything else (stubs).
+      function tripTier(r) {
+        if (!r || r.endReason === 'slc-abandon') return 'B';
+        var durS = ((r.endTs || 0) - (r.startTs || 0)) / 1000;
+        var dist = (typeof r.distM === 'number') ? r.distM : 0;
+        var natural = (r.endReason === 'route-complete' || r.endReason === 'got-off' || r.endReason === 'skip-final' || r.endReason === 'schedule-override');
+        if (natural && (durS >= 60 || dist >= 100)) return 'A';
+        if (durS >= 180 || dist >= 250) return 'A';
+        return 'B';
+      }
+      // Stored card wrapper {rec, dateKey, route}: dateKey is the ride's
+      // Toronto start-day, persisted at save time (never derived from the
+      // D13-shifted startTs). A v88 raw record migrates on read.
+      function readTripCard() {
+        try {
+          var raw = localStorage.getItem('bsa_trip_card');
+          if (!raw) return null;
+          var v = JSON.parse(raw);
+          if (v && v.rec && v.rec.endTs !== undefined) return v;
+          if (v && v.endTs !== undefined) return { rec: v, dateKey: torontoDateStrOf(v.startTs || v.endTs), route: v.route || '' };
+        } catch (e) {}
+        return null;
+      }
+      // Save guard (P1): a Tier B ending never replaces a same-contest
+      // (same route + same start-day) Tier A card; within a tier the later
+      // endTs wins; a different contest always replaces.
+      function saveTripCard(rec, dateKey) {
+        try {
+          var dk = dateKey || torontoDateStr();
+          var stored = readTripCard();
+          if (stored && stored.route === rec.route && stored.dateKey === dk) {
+            var st = tripTier(stored.rec), it = tripTier(rec);
+            if (st === 'A' && it === 'B') return;
+            if (st === it && (stored.rec.endTs || 0) > (rec.endTs || 0)) return;
+          }
+          localStorage.setItem('bsa_trip_card', JSON.stringify({ rec: rec, dateKey: dk, route: rec.route }));
+        } catch (e) {}
+      }
+      // Tier-aware clear at a ride stamp (P1): only a Tier B/absent card
+      // clears; a Tier A card survives so the save guard can protect it.
+      function clearTripCardAtRideStart() {
+        try {
+          var stored = readTripCard();
+          if (!stored || tripTier(stored.rec) === 'B') localStorage.removeItem('bsa_trip_card');
+        } catch (e) {}
+      }
+      var lastCardRideId = '';
+      function noteCardRideStart(state, snap) {
+        if (state !== 'active' || !snap || !snap.rideId) return;
+        var rid = String(snap.rideId);
+        if (rid === lastCardRideId) return;
+        lastCardRideId = rid;
+        clearTripCardAtRideStart();
+      }
+      // Render gating (P1): no card while a bus-portion ride is active; the
+      // current ride's own card (endTs at/after its stamp — the walk-phase
+      // got-off reveal, D9) still shows.
+      function refreshTripCardDisplay(state, snap) {
+        var stored = readTripCard();
+        var show = false;
+        if (stored) {
+          if (state !== 'active') show = true;
+          else if (snap && snap.startedAt && (stored.rec.endTs || 0) >= snap.startedAt) show = true;
+        }
+        if (show) renderTripSummary(stored.rec); else hideTripSummary();
+      }
       function tripStart() {
         var now = Date.now();
         tripAcc = { total: 0, anchorLat: null, anchorLng: null, hasFix: false, startedAt: now, dateKey: torontoDateStr(), rideId: 'w' + now.toString(36) + Math.floor(Math.random() * 1e6).toString(36), onBusTaken: false, offset: 0, sumStartTs: null, delaySec: null, written: false };
         hideTripSummary();
-        try { localStorage.removeItem('bsa_trip_card'); } catch (e) {}
+        clearTripCardAtRideStart();
       }
       function tripOnFix(lat, lng, acc) {
         if (!tripAcc || tripAcc.written) return;
@@ -1627,8 +1867,8 @@
           } catch (e) {}
         }
         logEvent('SYS', 'Trip summary written (' + endReason + ')');
-        saveTripCard(rec);
-        renderTripSummary(rec);
+        saveTripCard(rec, tripAcc.dateKey);
+        refreshTripCardDisplay('ended', null); // render the stored card (the guard may have kept a Tier A card)
       }
       function fmtTripDuration(ms) {
         var mins = Math.round(ms / 60000);
@@ -1654,9 +1894,9 @@
         $('tripSummaryCard').hidden = false;
       }
       function hideTripSummary() { var c = $('tripSummaryCard'); if (c) c.hidden = true; }
-      function saveTripCard(rec) { try { localStorage.setItem('bsa_trip_card', JSON.stringify(rec)); } catch (e) {} }
       function restoreTripCard() {
-        try { var raw = localStorage.getItem('bsa_trip_card'); if (raw) renderTripSummary(JSON.parse(raw)); } catch (e) {}
+        var stored = readTripCard();
+        if (stored) renderTripSummary(stored.rec);
       }
 
       function onPosition(position) {
@@ -1981,6 +2221,7 @@ var AM_CHECKPOINTS = [
           fbBase: FB_BASE,
           fbPath: FB_PATH,
           followerOn: followerAlertsOn(),
+          autoLog: autoLogOn(),
           sound: soundOn(),
           snapDistance: getSnapDistance(),
           schedEnabled: sched.enabled,
@@ -2202,6 +2443,8 @@ var AM_CHECKPOINTS = [
         else state = 'none';
         logLastSnap = { state: state, snap: snap };
         try { logSeedCheck(state, snap); } catch (e) {}
+        try { drainLogOutcomes(); } catch (e) {} // v9.48: outcomes settle BEFORE ending triggers re-evaluate
+        try { noteCardRideStart(state, snap); } catch (e) {} // v9.48: tier-aware card clear at a native ride stamp
         // Test All owns the display unless a real native ride is active —
         // then the ride takes over and the simulation aborts.
         if (testAllActive) {
@@ -2230,8 +2473,17 @@ var AM_CHECKPOINTS = [
           if (state === 'ended' && snap && snap.endReason === 'got-off') { try { logEndingTrigger('got-off', snap); } catch (e) {} }
           if (tracking && state === 'ended') stopTracking(false, 'snapshot-ended');
         }
-        if (snap && snap.tripSummary) { saveTripCard(snap.tripSummary); renderTripSummary(snap.tripSummary); }
-        else if (state === 'active') hideTripSummary();
+        if (snap && snap.tripSummary) {
+          var _ts = snap.tripSummary;
+          // v9.48: save only this snapshot ride's own card (a retained
+          // previous card attached mid-ride is already stored with its
+          // true start-day key); the tier guard inside decides replacement.
+          if (state !== 'active' || !snap.startedAt || (_ts.endTs || 0) >= snap.startedAt) {
+            saveTripCard(_ts, snap.startedAt ? torontoDateStrOf(snap.startedAt) : torontoDateStr());
+          }
+        }
+        if (state === 'completed' || state === 'ended') persistLogs(); // v9.48: close the page-logs bridge staleness at endings
+        refreshTripCardDisplay(state, snap);
         try { logRequestTick(false); } catch (e) {}
         if (snap) renderSettingsFromSnapshot(snap);
         return true;
